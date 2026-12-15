@@ -1,3 +1,4 @@
+using System.Security.Claims;
 using System.Text.Json;
 using Dapper;
 using Microsoft.AspNetCore.Authorization;
@@ -8,7 +9,7 @@ using Rezerwo.Finance.Weeks;
 namespace Rezerwo.Api.Rooms;
 
 [ApiController, Route("rooms")]
-public class RoomsController(Db db) : ControllerBase
+public class RoomsController(Db db, TimeProvider time) : ControllerBase
 {
     [HttpGet]
     public async Task<IEnumerable<Room>> List(
@@ -17,12 +18,15 @@ public class RoomsController(Db db) : ControllerBase
     )
     {
         await using var c = db.Open();
-        var rows = await c.QueryAsync<RoomRow>(
-            "SELECT id,office_id,name,capacity,hourly_rate_minor,equipment,is_active "
-                + "FROM rooms WHERE (@officeId IS NULL OR office_id=@officeId) AND is_active=1",
-            new { officeId }
-        );
-        return rows.Select(r => new
+        var rows = (
+            await c.QueryAsync<RoomRow>(
+                "SELECT r.id,r.office_id,r.name,r.capacity,r.hourly_rate_minor,r.equipment,"
+                    + "r.is_active,o.time_zone FROM rooms r JOIN offices o ON o.id=r.office_id "
+                    + "WHERE (@officeId IS NULL OR r.office_id=@officeId) AND r.is_active=1",
+                new { officeId }
+            )
+        )
+            .Select(r => new
             {
                 r,
                 Equipment = JsonSerializer.Deserialize<string[]>(r.equipment ?? "[]")
@@ -32,16 +36,52 @@ public class RoomsController(Db db) : ControllerBase
                 equipment is null
                 || r.Equipment.Contains(equipment, StringComparer.OrdinalIgnoreCase)
             )
-            .Select(r => new Room(
-                r.r.id,
-                r.r.office_id,
-                r.r.name,
-                r.r.capacity,
-                r.r.hourly_rate_minor,
-                r.Equipment.Length > 0 ? r.Equipment : null,
-                r.r.is_active != 0
-            ));
+            .ToList();
+
+        // bookings_in_week only for the manager of the room's office and administrators (REZ-101, D2).
+        var counts = new Dictionary<int, int>();
+        foreach (
+            var office in rows.Select(x => (x.r.office_id, x.r.time_zone))
+                .Distinct()
+                .Where(o => CanSeeWeeklyCount(o.office_id))
+        )
+        {
+            var (start, end) = OfficeWeek.Bounds(
+                time.GetUtcNow(),
+                TimeZoneInfo.FindSystemTimeZoneById(office.time_zone)
+            );
+            var officeCounts = await c.QueryAsync<(int roomId, int count)>(
+                "SELECT b.room_id, COUNT(*) FROM bookings b JOIN rooms r ON r.id=b.room_id "
+                    + "WHERE r.office_id=@officeId AND b.status='confirmed' "
+                    + "AND b.starts_at_utc >= @start AND b.starts_at_utc < @end GROUP BY b.room_id",
+                new
+                {
+                    officeId = office.office_id,
+                    start,
+                    end,
+                }
+            );
+            foreach (var (roomId, count) in officeCounts)
+                counts[roomId] = count;
+        }
+
+        return rows.Select(r => new Room(
+            r.r.id,
+            r.r.office_id,
+            r.r.name,
+            r.r.capacity,
+            r.r.hourly_rate_minor,
+            r.Equipment.Length > 0 ? r.Equipment : null,
+            r.r.is_active != 0,
+            CanSeeWeeklyCount(r.r.office_id) ? counts.GetValueOrDefault(r.r.id) : null
+        ));
     }
+
+    private bool CanSeeWeeklyCount(int officeId) =>
+        User.IsInRole("admin")
+        || User.IsInRole("office_manager")
+            && int.TryParse(User.FindFirst("office_id")?.Value, out var ownOffice)
+            && ownOffice == officeId;
 
     [HttpGet("{id:int}/availability")]
     public async Task<IActionResult> Availability(int id, [FromQuery] DateOnly date)
@@ -82,5 +122,6 @@ file sealed record RoomRow(
     int capacity,
     int hourly_rate_minor,
     string? equipment,
-    int is_active
+    int is_active,
+    string time_zone
 );

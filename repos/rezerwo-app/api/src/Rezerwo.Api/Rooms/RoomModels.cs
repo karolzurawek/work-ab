@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace Rezerwo.Api.Rooms;
 
 public sealed record Room(
@@ -7,7 +9,9 @@ public sealed record Room(
     int capacity,
     int hourly_rate_minor,
     string[]? equipment,
-    bool is_active
+    bool is_active,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        int? bookings_in_week = null
 );
 
 public sealed record Office(
